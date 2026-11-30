@@ -13,6 +13,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -98,6 +99,7 @@ namespace BandejaImpressoras
                 EscolherPadrao(impressoras, MensagemEscolha());
                 if (!Contem(impressoras, config.ImpressoraPadrao)) return;
             }
+            AplicarNoWindows(config.ImpressoraPadrao);
             AbrirFila(config.ImpressoraPadrao);
         }
 
@@ -172,6 +174,8 @@ namespace BandejaImpressoras
 
             if (!Contem(impressoras, config.ImpressoraPadrao))
                 EscolherPadrao(impressoras, MensagemEscolha());
+            else
+                AplicarNoWindows(config.ImpressoraPadrao);
         }
 
         string MensagemEscolha() => config.ImpressoraPadrao == null
@@ -198,6 +202,18 @@ namespace BandejaImpressoras
             config.ImpressoraPadrao = nome;
             config.Salvar();
             AtualizarDica();
+            AplicarNoWindows(nome);
+        }
+
+        // A padrão do programa também vira a padrão do Windows.
+        void AplicarNoWindows(string nome)
+        {
+            try { Spooler.DefinirPadraoDoWindows(nome); }
+            catch (Exception ex)
+            {
+                icone.ShowBalloonTip(8000, "Impressora padrão do Windows",
+                    $"Não foi possível definir \"{nome}\" como padrão do Windows: {ex.Message}", ToolTipIcon.Warning);
+            }
         }
 
         void AbrirFila(string nome)
@@ -301,6 +317,38 @@ namespace BandejaImpressoras
         [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool EnumPrinters(int flags, string name, int level, IntPtr buffer, int cbBuf,
                                         out int pcbNeeded, out int pcReturned);
+
+        [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetDefaultPrinter(StringBuilder buffer, ref int size);
+
+        [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool SetDefaultPrinter(string name);
+
+        public static string PadraoDoWindows()
+        {
+            int tamanho = 0;
+            GetDefaultPrinter(null, ref tamanho);
+            if (tamanho == 0) return null;
+            var buffer = new StringBuilder(tamanho);
+            return GetDefaultPrinter(buffer, ref tamanho) ? buffer.ToString() : null;
+        }
+
+        /// <summary>
+        /// Desmarca "Deixar o Windows gerenciar minha impressora padrão" e define a impressora
+        /// como padrão do Windows (só grava se algo estiver diferente).
+        /// </summary>
+        public static void DefinirPadraoDoWindows(string nome)
+        {
+            const string chave = @"Software\Microsoft\Windows NT\CurrentVersion\Windows";
+            using (var k = Registry.CurrentUser.CreateSubKey(chave))
+            {
+                if (!(k.GetValue("LegacyDefaultPrinterMode") is int modo) || modo != 1)
+                    k.SetValue("LegacyDefaultPrinterMode", 1, RegistryValueKind.DWord);
+            }
+
+            if (!string.Equals(PadraoDoWindows(), nome, StringComparison.OrdinalIgnoreCase) && !SetDefaultPrinter(nome))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
 
         // Nível 4 só lê o registro (não consulta servidores de rede), por isso é rápido e não trava
         // quando uma impressora compartilhada está desligada.

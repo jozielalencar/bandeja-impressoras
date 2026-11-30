@@ -10,7 +10,7 @@ Programa para Windows 10/11 que fica **só na bandeja do sistema** e abre a fila
 | **Impressora salva sumiu** | Avisa e pede outra; o programa continua funcionando mesmo se você cancelar. |
 | **Toda vez que o programa abre** | Remove a impressora virtual **OneNote (Desktop)**, se ela estiver instalada. Com "Iniciar com o Windows" ligado, isso acontece a cada logon. |
 
-> A "impressora padrão" aqui é a preferência do programa. A impressora padrão do Windows não é alterada.
+> A impressora padrão do programa também vira a **padrão do Windows**, e o programa desmarca "Deixar o Windows gerenciar minha impressora padrão". Isso é aplicado ao abrir o programa, ao trocar a padrão e a cada clique esquerdo.
 
 ## Instalação
 
@@ -46,6 +46,7 @@ Se o ícone não aparecer, ele está em "ícones ocultos" (a setinha ^ da barra 
 Tudo usa APIs nativas do Windows, sem software de terceiros:
 
 - **Listagem:** `EnumPrinters` (winspool.drv), nível 4, com impressoras locais e conexões de rede. O nível 4 só lê o registro, então não trava quando uma impressora de rede está desligada.
+- **Padrão do Windows:** `SetDefaultPrinter` (winspool.drv), mais o valor `LegacyDefaultPrinterMode = 1` em `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Windows`, que é a opção "Deixar o Windows gerenciar minha impressora padrão" desmarcada.
 - **Fila:** `rundll32 printui.dll,PrintUIEntry /o /n "<impressora>"` abre a janela nativa "Ver o que está sendo impresso".
 - **Configuração:** `%APPDATA%\BandejaImpressoras\config.json`.
 - **Iniciar com o Windows:** atalho `Bandeja de Impressoras.lnk` na pasta Inicializar do usuário (`shell:startup`). O desinstalador apaga esse atalho.
