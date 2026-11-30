@@ -22,33 +22,89 @@ namespace BandejaImpressoras
 {
     static class Program
     {
+        /// <summary>Pasta do programa: também guarda o config.json e o log.txt.</summary>
+        public const string Pasta = @"C:\Atlas\bandeja-impressoras";
+
+        /// <summary>Sinal que uma segunda cópia do programa manda para a que já está aberta.</summary>
+        const string EventoJaAberto = @"Local\BandejaImpressoras.JaAberto";
+
+        public static string Versao => Application.ProductVersion;
+
         [STAThread]
         static int Main(string[] args)
         {
             // Chamado pelo instalador: remove a impressora virtual do OneNote e sai, sem abrir a bandeja.
             if (args.Any(a => string.Equals(a, "/remover-onenote", StringComparison.OrdinalIgnoreCase)))
-                return Spooler.RemoverImpressora(Spooler.ImpressoraOneNote);
+                return RemoverOneNote("instalador");
 
             // Apenas uma instância por usuário.
             using (var mutex = new Mutex(true, @"Local\BandejaImpressoras", out bool primeiraInstancia))
             {
-                if (!primeiraInstancia) return 0;
+                if (!primeiraInstancia)
+                {
+                    // Avisa a cópia aberta, que mostra um balão apontando para o ícone.
+                    if (EventWaitHandle.TryOpenExisting(EventoJaAberto, out var aberto))
+                        using (aberto) aberto.Set();
+                    return 0;
+                }
+
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
 
                 // Qualquer erro inesperado vira um aviso simples, sem derrubar o programa.
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += (s, e) =>
+                {
+                    Log.Escrever("Erro inesperado: " + e.Exception);
                     MessageBox.Show("Ocorreu um erro:\n" + e.Exception.Message, "Bandeja de Impressoras",
                                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                };
+
+                Log.Escrever($"Início da versão {Versao} (usuário {Environment.UserName}).");
 
                 // A cada início (inclusive no logon), remove a impressora do OneNote se ela tiver
                 // voltado (ex.: reparo do Office). Em segundo plano, para não atrasar o ícone.
-                ThreadPool.QueueUserWorkItem(_ => Spooler.RemoverImpressora(Spooler.ImpressoraOneNote));
+                ThreadPool.QueueUserWorkItem(_ => RemoverOneNote("início"));
 
-                Application.Run(new TrayApp());
+                using (var jaAberto = new EventWaitHandle(false, EventResetMode.AutoReset, EventoJaAberto))
+                    Application.Run(new TrayApp(jaAberto));
+                Log.Escrever("Programa encerrado.");
             }
             return 0;
+        }
+
+        static int RemoverOneNote(string origem)
+        {
+            int erro = Spooler.RemoverImpressora(Spooler.ImpressoraOneNote);
+            if (erro != 0)
+                Log.Escrever($"Não foi possível remover \"{Spooler.ImpressoraOneNote}\" ({origem}): " +
+                             new Win32Exception(erro).Message + $" (código {erro}).");
+            return erro;
+        }
+    }
+
+    /// <summary>Log em C:\Atlas\bandeja-impressoras\log.txt (passando de 1 MB, vira log.anterior.txt).</summary>
+    static class Log
+    {
+        static readonly string Arquivo = Path.Combine(Program.Pasta, "log.txt");
+        static readonly object trava = new object();
+
+        public static void Escrever(string mensagem)
+        {
+            try
+            {
+                lock (trava)
+                {
+                    Directory.CreateDirectory(Program.Pasta);
+                    var info = new FileInfo(Arquivo);
+                    if (info.Exists && info.Length > 1024 * 1024)
+                        File.Copy(Arquivo, Path.Combine(Program.Pasta, "log.anterior.txt"), true);
+                    string linha = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {mensagem}\r\n";
+                    if (info.Exists && info.Length > 1024 * 1024) File.WriteAllText(Arquivo, linha, Encoding.UTF8);
+                    else File.AppendAllText(Arquivo, linha, Encoding.UTF8);
+                }
+            }
+            catch (Exception ex) { Debug.WriteLine(ex); } // o log nunca derruba o programa
         }
     }
 
@@ -60,7 +116,19 @@ namespace BandejaImpressoras
         bool dialogoAberto;
         DateTime ultimaAbertura;
 
-        public TrayApp()
+        // Início: impressoras de rede podem demorar a aparecer no logon.
+        const int TentativasNoInicio = 10;
+        const int IntervaloTentativa = 3000;
+        readonly System.Windows.Forms.Timer timerInicio = new System.Windows.Forms.Timer();
+        int tentativas;
+
+        // Acompanha a padrão do Windows para adotar trocas feitas nas Configurações.
+        readonly System.Windows.Forms.Timer timerWindows = new System.Windows.Forms.Timer { Interval = 2000 };
+        string ultimoErroAplicar;
+
+        readonly RegisteredWaitHandle esperaJaAberto;
+
+        public TrayApp(EventWaitHandle jaAberto)
         {
             icone = new NotifyIcon
             {
@@ -72,10 +140,24 @@ namespace BandejaImpressoras
             menuDireito.Opening += (s, e) => { MontarMenuDireito(); e.Cancel = false; };
             AtualizarDica();
 
+            // Outra cópia foi aberta: avisa que o programa já está na bandeja.
+            var contexto = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            esperaJaAberto = ThreadPool.RegisterWaitForSingleObject(jaAberto,
+                (estado, tempoEsgotado) => contexto.Post(_ => AvisarJaAberto(), null), null, Timeout.Infinite, false);
+
+            timerWindows.Tick += (s, e) => Sincronizar("troca no Windows");
+
             // Verifica a impressora padrão logo depois que o loop de mensagens começa.
-            var timer = new System.Windows.Forms.Timer { Interval = 300 };
-            timer.Tick += (s, e) => { timer.Dispose(); VerificarPadrao(); };
-            timer.Start();
+            timerInicio.Interval = 300;
+            timerInicio.Tick += (s, e) => { timerInicio.Stop(); VerificarPadrao(); };
+            timerInicio.Start();
+        }
+
+        void AvisarJaAberto()
+        {
+            Log.Escrever("O programa foi aberto de novo; ele já estava na bandeja.");
+            icone.ShowBalloonTip(5000, "Bandeja de Impressoras",
+                "O programa já está aberto. Clique neste ícone para abrir a fila da impressora padrão.", ToolTipIcon.Info);
         }
 
         // ---------- Clique esquerdo ----------
@@ -99,7 +181,7 @@ namespace BandejaImpressoras
                 EscolherPadrao(impressoras, MensagemEscolha());
                 if (!Contem(impressoras, config.ImpressoraPadrao)) return;
             }
-            AplicarNoWindows(config.ImpressoraPadrao);
+            Sincronizar("clique", impressoras);
             AbrirFila(config.ImpressoraPadrao);
         }
 
@@ -109,6 +191,9 @@ namespace BandejaImpressoras
         {
             var impressoras = Spooler.ListarImpressoras();
             menuDireito.Items.Clear();
+
+            menuDireito.Items.Add(new ToolStripMenuItem("Bandeja de Impressoras " + Program.Versao) { Enabled = false });
+            menuDireito.Items.Add(new ToolStripSeparator());
 
             string atual = config.ImpressoraPadrao ?? "(nenhuma)";
             menuDireito.Items.Add(new ToolStripMenuItem("Padrão: " + atual) { Enabled = false });
@@ -136,9 +221,14 @@ namespace BandejaImpressoras
             var iniciar = new ToolStripMenuItem("Iniciar com o Windows") { Checked = Autostart.Ativo() };
             iniciar.Click += (s, e) =>
             {
-                try { Autostart.Definir(!iniciar.Checked); }
+                try
+                {
+                    Autostart.Definir(!iniciar.Checked);
+                    Log.Escrever("Iniciar com o Windows: " + (iniciar.Checked ? "desligado." : "ligado."));
+                }
                 catch (Exception ex)
                 {
+                    Log.Escrever("Falha ao alterar \"Iniciar com o Windows\": " + ex.Message);
                     icone.ShowBalloonTip(8000, "Iniciar com o Windows",
                         "Não foi possível alterar a inicialização automática: " + ex.Message +
                         " Um antivírus pode estar bloqueando a alteração.", ToolTipIcon.Warning);
@@ -166,16 +256,63 @@ namespace BandejaImpressoras
         void VerificarPadrao()
         {
             var impressoras = Spooler.ListarImpressoras();
-            if (impressoras.Count == 0)
+            bool encontrada = Contem(impressoras, config.ImpressoraPadrao);
+
+            // No logon, impressoras de rede podem ainda não ter aparecido: espera um pouco
+            // antes de dizer que a impressora salva sumiu. (Na primeira execução não há o que esperar.)
+            bool aguardar = impressoras.Count == 0 || (config.ImpressoraPadrao != null && !encontrada);
+            if (aguardar && tentativas < TentativasNoInicio)
             {
-                icone.ShowBalloonTip(5000, "Bandeja de Impressoras", "Nenhuma impressora instalada.", ToolTipIcon.Warning);
+                if (tentativas == 0)
+                    Log.Escrever(impressoras.Count == 0
+                        ? "Nenhuma impressora encontrada; tentando de novo."
+                        : $"Impressora \"{config.ImpressoraPadrao}\" não encontrada; tentando de novo.");
+                tentativas++;
+                timerInicio.Interval = IntervaloTentativa;
+                timerInicio.Start();
                 return;
             }
 
-            if (!Contem(impressoras, config.ImpressoraPadrao))
+            Log.Escrever($"{impressoras.Count} impressora(s) encontrada(s)" +
+                         (tentativas > 0 ? $" após {tentativas} nova(s) tentativa(s)." : ".") +
+                         $" Padrão do programa: {config.ImpressoraPadrao ?? "(nenhuma)"}.");
+
+            if (impressoras.Count == 0)
+                icone.ShowBalloonTip(5000, "Bandeja de Impressoras", "Nenhuma impressora instalada.", ToolTipIcon.Warning);
+            else if (!encontrada)
                 EscolherPadrao(impressoras, MensagemEscolha());
             else
-                AplicarNoWindows(config.ImpressoraPadrao);
+                Sincronizar("início", impressoras);
+
+            timerWindows.Start();
+        }
+
+        /// <summary>
+        /// Mantém a padrão do programa e a do Windows iguais:
+        /// - se o usuário trocou a padrão no Windows (com o gerenciamento automático desligado), o programa adota a nova;
+        /// - senão (Windows gerenciando, sem padrão ou com uma impressora que não existe), aplica a do programa no Windows.
+        /// </summary>
+        void Sincronizar(string motivo, List<string> impressoras = null)
+        {
+            if (dialogoAberto || config.ImpressoraPadrao == null) return;
+
+            string doWindows = Spooler.PadraoDoWindows();
+            bool modoManual = Spooler.ModoManual();
+            if (modoManual && string.Equals(doWindows, config.ImpressoraPadrao, StringComparison.OrdinalIgnoreCase))
+                return; // já está tudo igual (caso comum: custa duas leituras do registro)
+
+            impressoras = impressoras ?? Spooler.ListarImpressoras();
+            if (modoManual && doWindows != null && Contem(impressoras, doWindows))
+            {
+                Log.Escrever($"A padrão do Windows foi trocada para \"{doWindows}\" ({motivo}); o programa adotou essa impressora.");
+                config.ImpressoraPadrao = doWindows;
+                config.Salvar();
+                AtualizarDica();
+                return;
+            }
+
+            if (Contem(impressoras, config.ImpressoraPadrao))
+                AplicarNoWindows(config.ImpressoraPadrao, motivo);
         }
 
         string MensagemEscolha() => config.ImpressoraPadrao == null
@@ -199,30 +336,37 @@ namespace BandejaImpressoras
 
         void DefinirPadrao(string nome)
         {
+            Log.Escrever($"Padrão escolhida no programa: \"{nome}\".");
             config.ImpressoraPadrao = nome;
             config.Salvar();
             AtualizarDica();
-            AplicarNoWindows(nome);
+            AplicarNoWindows(nome, "escolha no programa");
         }
 
         // A padrão do programa também vira a padrão do Windows.
-        void AplicarNoWindows(string nome)
+        void AplicarNoWindows(string nome, string motivo)
         {
-            try { Spooler.DefinirPadraoDoWindows(nome); }
+            try
+            {
+                if (Spooler.DefinirPadraoDoWindows(nome))
+                    Log.Escrever($"\"{nome}\" aplicada como padrão do Windows ({motivo}).");
+                ultimoErroAplicar = null;
+            }
             catch (Exception ex)
             {
+                // A verificação periódica tentaria de novo a cada 2 s: avisa só uma vez por erro.
+                string erro = nome + ex.Message;
+                if (erro == ultimoErroAplicar) return;
+                ultimoErroAplicar = erro;
+                Log.Escrever($"Falha ao aplicar \"{nome}\" como padrão do Windows ({motivo}): {ex.Message}");
                 icone.ShowBalloonTip(8000, "Impressora padrão do Windows",
                     $"Não foi possível definir \"{nome}\" como padrão do Windows: {ex.Message}", ToolTipIcon.Warning);
             }
         }
 
+        // Quem chama já conferiu que a impressora existe (clique esquerdo e item do menu).
         void AbrirFila(string nome)
         {
-            if (!Contem(Spooler.ListarImpressoras(), nome))
-            {
-                icone.ShowBalloonTip(5000, "Bandeja de Impressoras", $"A impressora \"{nome}\" não foi encontrada.", ToolTipIcon.Warning);
-                return;
-            }
             try
             {
                 // Janela nativa "Ver o que está sendo impresso" (fila de trabalhos) da impressora.
@@ -230,6 +374,7 @@ namespace BandejaImpressoras
             }
             catch (Exception ex)
             {
+                Log.Escrever($"Falha ao abrir a fila de \"{nome}\": {ex.Message}");
                 icone.ShowBalloonTip(5000, "Erro ao abrir a fila", ex.Message, ToolTipIcon.Error);
             }
         }
@@ -251,7 +396,14 @@ namespace BandejaImpressoras
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) { icone.Dispose(); menuDireito.Dispose(); }
+            if (disposing)
+            {
+                esperaJaAberto.Unregister(null);
+                timerInicio.Dispose();
+                timerWindows.Dispose();
+                icone.Dispose();
+                menuDireito.Dispose();
+            }
             base.Dispose(disposing);
         }
     }
@@ -333,21 +485,35 @@ namespace BandejaImpressoras
             return GetDefaultPrinter(buffer, ref tamanho) ? buffer.ToString() : null;
         }
 
+        const string ChaveWindows = @"Software\Microsoft\Windows NT\CurrentVersion\Windows";
+
+        /// <summary>True se "Deixar o Windows gerenciar minha impressora padrão" está desmarcada.</summary>
+        public static bool ModoManual()
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(ChaveWindows))
+                return k?.GetValue("LegacyDefaultPrinterMode") is int modo && modo == 1;
+        }
+
         /// <summary>
         /// Desmarca "Deixar o Windows gerenciar minha impressora padrão" e define a impressora
-        /// como padrão do Windows (só grava se algo estiver diferente).
+        /// como padrão do Windows. Só grava o que estiver diferente; devolve true se mudou algo.
         /// </summary>
-        public static void DefinirPadraoDoWindows(string nome)
+        public static bool DefinirPadraoDoWindows(string nome)
         {
-            const string chave = @"Software\Microsoft\Windows NT\CurrentVersion\Windows";
-            using (var k = Registry.CurrentUser.CreateSubKey(chave))
+            bool mudou = false;
+            if (!ModoManual())
             {
-                if (!(k.GetValue("LegacyDefaultPrinterMode") is int modo) || modo != 1)
+                using (var k = Registry.CurrentUser.CreateSubKey(ChaveWindows))
                     k.SetValue("LegacyDefaultPrinterMode", 1, RegistryValueKind.DWord);
+                mudou = true;
             }
 
-            if (!string.Equals(PadraoDoWindows(), nome, StringComparison.OrdinalIgnoreCase) && !SetDefaultPrinter(nome))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!string.Equals(PadraoDoWindows(), nome, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!SetDefaultPrinter(nome)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                mudou = true;
+            }
+            return mudou;
         }
 
         // Nível 4 só lê o registro (não consulta servidores de rede), por isso é rápido e não trava
@@ -425,11 +591,14 @@ namespace BandejaImpressoras
         }
     }
 
-    /// <summary>Configuração em %APPDATA%\BandejaImpressoras\config.json.</summary>
+    /// <summary>Configuração em C:\Atlas\bandeja-impressoras\config.json.</summary>
     [DataContract]
     class Config
     {
-        static readonly string Arquivo = Path.Combine(
+        static readonly string Arquivo = Path.Combine(Program.Pasta, "config.json");
+
+        // Versões até a 1.0.7 salvavam em %APPDATA%; o arquivo antigo é lido uma vez e migrado.
+        static readonly string ArquivoAntigo = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BandejaImpressoras", "config.json");
 
         [DataMember(Name = "impressoraPadrao")]
@@ -437,14 +606,25 @@ namespace BandejaImpressoras
 
         public static Config Carregar()
         {
+            var config = Ler(Arquivo);
+            if (config == null && (config = Ler(ArquivoAntigo)) != null)
+            {
+                Log.Escrever($"Configuração migrada de {ArquivoAntigo}.");
+                config.Salvar();
+            }
+            return config ?? new Config();
+        }
+
+        static Config Ler(string arquivo)
+        {
             try
             {
-                if (File.Exists(Arquivo))
-                    using (var s = File.OpenRead(Arquivo))
-                        return (Config)new DataContractJsonSerializer(typeof(Config)).ReadObject(s) ?? new Config();
+                if (File.Exists(arquivo))
+                    using (var s = File.OpenRead(arquivo))
+                        return (Config)new DataContractJsonSerializer(typeof(Config)).ReadObject(s);
             }
-            catch (Exception ex) { Debug.WriteLine(ex); } // arquivo corrompido: começa do zero
-            return new Config();
+            catch (Exception ex) { Log.Escrever($"Configuração ilegível em {arquivo}: {ex.Message}"); } // começa do zero
+            return null;
         }
 
         public void Salvar()
@@ -457,6 +637,7 @@ namespace BandejaImpressoras
             }
             catch (Exception ex)
             {
+                Log.Escrever("Falha ao salvar a configuração: " + ex.Message);
                 MessageBox.Show("Não foi possível salvar a configuração:\n" + ex.Message, "Bandeja de Impressoras",
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }

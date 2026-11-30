@@ -7,10 +7,13 @@ Programa para Windows 10/11 que fica **só na bandeja do sistema** e abre a fila
 | **Clique esquerdo** no ícone | Abre direto a **fila de trabalhos** da impressora padrão. |
 | **Clique direito** no ícone | Abrir a fila da padrão · **Trocar impressora padrão** (lista todas as impressoras instaladas) · **Iniciar com o Windows** · Sair |
 | **Primeira execução** | Pergunta qual impressora será a padrão e salva a escolha. |
-| **Impressora salva sumiu** | Avisa e pede outra; o programa continua funcionando mesmo se você cancelar. |
+| **Impressora salva sumiu** | Espera até 30 segundos, porque no logon as impressoras de rede podem demorar a aparecer. Se ela não voltar, avisa e pede outra. O programa continua funcionando mesmo se você cancelar. |
+| **Programa aberto de novo** | Se ele já está na bandeja, mostra um balão apontando para o ícone em vez de abrir uma segunda cópia. |
 | **Toda vez que o programa abre** | Remove a impressora virtual **OneNote (Desktop)**, se ela estiver instalada. Com "Iniciar com o Windows" ligado, isso acontece a cada logon. |
 
-> A impressora padrão do programa também vira a **padrão do Windows**, e o programa desmarca "Deixar o Windows gerenciar minha impressora padrão". Isso é aplicado ao abrir o programa, ao trocar a padrão e a cada clique esquerdo.
+> **Padrão do programa e padrão do Windows andam juntas.** A impressora escolhida no programa vira a padrão do Windows, e o programa desmarca "Deixar o Windows gerenciar minha impressora padrão". Se o usuário trocar a padrão nas Configurações do Windows, o programa adota a nova impressora em até 2 segundos. Se a opção "Deixar o Windows gerenciar" for marcada de novo, o programa a desmarca e reaplica a padrão dele.
+
+O topo do menu do clique direito mostra a versão instalada.
 
 ## Instalação
 
@@ -48,7 +51,9 @@ Tudo usa APIs nativas do Windows, sem software de terceiros:
 - **Listagem:** `EnumPrinters` (winspool.drv), nível 4, com impressoras locais e conexões de rede. O nível 4 só lê o registro, então não trava quando uma impressora de rede está desligada.
 - **Padrão do Windows:** `SetDefaultPrinter` (winspool.drv), mais o valor `LegacyDefaultPrinterMode = 1` em `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Windows`, que é a opção "Deixar o Windows gerenciar minha impressora padrão" desmarcada.
 - **Fila:** `rundll32 printui.dll,PrintUIEntry /o /n "<impressora>"` abre a janela nativa "Ver o que está sendo impresso".
-- **Configuração:** `%APPDATA%\BandejaImpressoras\config.json`.
+- **Sincronização com o Windows:** a cada 2 segundos, o programa compara a padrão do Windows (`GetDefaultPrinter`) com a dele. Isso custa só duas leituras do registro.
+- **Configuração:** `C:\Atlas\bandeja-impressoras\config.json`. As versões até a 1.0.7 usavam `%APPDATA%\BandejaImpressoras\config.json`, e esse arquivo é migrado automaticamente na primeira abertura.
+- **Log:** `C:\Atlas\bandeja-impressoras\log.txt`. Registra início, impressoras encontradas, trocas de padrão e erros. Ao passar de 1 MB, o conteúdo vai para `log.anterior.txt`. A desinstalação mantém `config.json` e `log.txt`, para uma atualização não perder a escolha.
 - **Iniciar com o Windows:** atalho `Bandeja de Impressoras.lnk` na pasta Inicializar do usuário (`shell:startup`). O desinstalador apaga esse atalho.
 
 Todo o código está em [`src/BandejaImpressoras/Program.cs`](src/BandejaImpressoras/Program.cs).
@@ -64,6 +69,16 @@ Requer o [.NET SDK](https://dotnet.microsoft.com/download) (6 ou superior). O [W
 O resultado fica em `dist\BandejaImpressoras-1.0.0.msi`. O instalador está definido em [`installer/Package.wxs`](installer/Package.wxs).
 
 > Se a compilação falhar com "não foi possível copiar ... withSupportedRuntime.config", o caminho da pasta é longo demais (mais de 260 caracteres). Clone o repositório em um caminho mais curto, como `C:\src`.
+
+### Testar a impressora padrão do Windows
+
+Não teste pelo terminal de um app empacotado (MSIX), como o app desktop do Claude ou o Windows Terminal da Microsoft Store. O Windows dá a esses apps uma **cópia privada do registro do usuário (HKCU)**, e todo programa aberto por eles herda essa cópia. O resultado é um teste enganoso:
+
+- um `reg add` ou `printui /y` rodado nesse terminal muda só a cópia, não o Windows de verdade;
+- o programa aberto pelo instalador, pelo Explorer ou pela pasta Inicializar usa o registro real e não enxerga essa mudança;
+- o mesmo programa aberto pelo terminal enxerga só a cópia e "corrige" algo que não existe no Windows real.
+
+Para conferir o estado real, olhe em *Configurações › Bluetooth e dispositivos › Impressoras e scanners* ou use um terminal comum, como o `cmd.exe` aberto pelo menu Iniciar.
 
 ## Publicar uma versão
 
