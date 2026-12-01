@@ -1,6 +1,6 @@
 // Bandeja de Impressoras — ícone na bandeja do sistema para abrir a fila de impressão.
 // Clique esquerdo: abre a fila de impressão da impressora padrão.
-// Clique direito: trocar a impressora padrão, iniciar com o Windows, sair.
+// Clique direito: trocar a impressora padrão, iniciar com o Windows, verificar atualizações, sair.
 
 using System;
 using System.Collections.Generic;
@@ -9,12 +9,14 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -33,7 +35,13 @@ namespace BandejaImpressoras
         [STAThread]
         static int Main(string[] args)
         {
-            // Chamado pelo instalador: remove a impressora virtual do OneNote e sai, sem abrir a bandeja.
+            // Chamado pelo instalador: remove a impressora virtual do OneNote, liga "Iniciar com o Windows"
+            // (a menos que o usuário tenha desligado antes) e sai, sem abrir a bandeja.
+            if (args.Any(a => string.Equals(a, "/instalar", StringComparison.OrdinalIgnoreCase)))
+            {
+                AplicarInicioNaInstalacao();
+                return RemoverOneNote("instalador");
+            }
             if (args.Any(a => string.Equals(a, "/remover-onenote", StringComparison.OrdinalIgnoreCase)))
                 return RemoverOneNote("instalador");
 
@@ -71,6 +79,35 @@ namespace BandejaImpressoras
                 Log.Escrever("Programa encerrado.");
             }
             return 0;
+        }
+
+        /// <summary>
+        /// Na instalação, "Iniciar com o Windows" fica ligado. Se o usuário desligou pelo menu, a escolha
+        /// fica no config.json e é mantida ao atualizar ou reinstalar.
+        /// (A atualização desinstala a versão anterior, que apaga o atalho; por isso ele é recriado aqui.)
+        /// </summary>
+        static void AplicarInicioNaInstalacao()
+        {
+            var config = Config.Carregar();
+            if (config.IniciarComWindows == false)
+            {
+                Log.Escrever("Instalação: \"Iniciar com o Windows\" continua desligado (escolha do usuário).");
+                return;
+            }
+            try
+            {
+                Autostart.Definir(true);
+                if (config.IniciarComWindows != true)
+                {
+                    config.IniciarComWindows = true;
+                    config.Salvar(avisar: false);
+                }
+                Log.Escrever("Instalação: \"Iniciar com o Windows\" ligado.");
+            }
+            catch (Exception ex)
+            {
+                Log.Escrever("Instalação: não foi possível ligar \"Iniciar com o Windows\": " + ex.Message);
+            }
         }
 
         static int RemoverOneNote(string origem)
@@ -114,6 +151,7 @@ namespace BandejaImpressoras
         readonly ContextMenuStrip menuDireito = new ContextMenuStrip();
         readonly Config config = Config.Carregar();
         bool dialogoAberto;
+        bool verificandoAtualizacao;
         DateTime ultimaAbertura;
 
         // Início: impressoras de rede podem demorar a aparecer no logon.
@@ -223,8 +261,11 @@ namespace BandejaImpressoras
             {
                 try
                 {
-                    Autostart.Definir(!iniciar.Checked);
-                    Log.Escrever("Iniciar com o Windows: " + (iniciar.Checked ? "desligado." : "ligado."));
+                    bool ligar = !iniciar.Checked;
+                    Autostart.Definir(ligar);
+                    config.IniciarComWindows = ligar;
+                    config.Salvar();
+                    Log.Escrever("Iniciar com o Windows: " + (ligar ? "ligado." : "desligado."));
                 }
                 catch (Exception ex)
                 {
@@ -235,6 +276,13 @@ namespace BandejaImpressoras
                 }
             };
             menuDireito.Items.Add(iniciar);
+
+            var atualizar = new ToolStripMenuItem(verificandoAtualizacao ? "Verificando atualizações..." : "Verificar atualizações")
+            {
+                Enabled = !verificandoAtualizacao,
+            };
+            atualizar.Click += (s, e) => VerificarAtualizacao();
+            menuDireito.Items.Add(atualizar);
 
             menuDireito.Items.Add(new ToolStripSeparator());
 
@@ -249,6 +297,60 @@ namespace BandejaImpressoras
             var item = new ToolStripMenuItem(nome.Replace("&", "&&")) { Checked = padrao };
             if (padrao) item.Font = new Font(item.Font, FontStyle.Bold);
             return item;
+        }
+
+        // ---------- Atualizações ----------
+
+        async void VerificarAtualizacao()
+        {
+            if (verificandoAtualizacao) return;
+            verificandoAtualizacao = true;
+            try
+            {
+                Log.Escrever("Verificando atualizações.");
+                var release = await Task.Run(() => Atualizacao.UltimaVersao());
+                var instalada = Atualizacao.ParseVersao(Program.Versao);
+                var nova = Atualizacao.ParseVersao(release.Tag);
+
+                if (nova == null || instalada == null || nova <= instalada)
+                {
+                    Log.Escrever($"Sem atualização: instalada {Program.Versao}, mais recente {release.Tag}.");
+                    MessageBox.Show($"Você já está com a versão mais recente ({Program.Versao}).",
+                                    "Bandeja de Impressoras", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                Log.Escrever($"Atualização disponível: {release.Tag} (instalada {Program.Versao}).");
+                string texto = $"A versão {nova} está disponível (instalada: {Program.Versao}).\n\n";
+                if (release.UrlMsi == null)
+                {
+                    if (MessageBox.Show(texto + "Abrir a página de download?", "Bandeja de Impressoras",
+                                        MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
+                        Process.Start(release.Pagina);
+                    return;
+                }
+
+                if (MessageBox.Show(texto + "Baixar e instalar agora? O programa será fechado e aberto de novo pelo instalador.",
+                                    "Bandeja de Impressoras", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
+                    return;
+
+                icone.ShowBalloonTip(3000, "Bandeja de Impressoras", $"Baixando a versão {nova}...", ToolTipIcon.Info);
+                string arquivo = await Task.Run(() => Atualizacao.Baixar(release.UrlMsi));
+                Log.Escrever($"Instalador baixado em {arquivo}; iniciando a instalação.");
+                Process.Start("msiexec.exe", $"/i \"{arquivo}\"");
+
+                // Sai antes de o instalador perguntar se pode fechar o programa; ele o abre de novo ao terminar.
+                Log.Escrever("Programa fechado para a atualização.");
+                icone.Visible = false;
+                Application.Exit();
+            }
+            catch (Exception ex)
+            {
+                Log.Escrever("Falha ao verificar atualizações: " + ex.Message);
+                MessageBox.Show("Não foi possível verificar atualizações:\n" + ex.Message, "Bandeja de Impressoras",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally { verificandoAtualizacao = false; }
         }
 
         // ---------- Ações ----------
@@ -452,6 +554,77 @@ namespace BandejaImpressoras
         protected override void OnShown(EventArgs e) { base.OnShown(e); Activate(); lista.Focus(); }
     }
 
+    /// <summary>Consulta a última versão publicada nas Releases do GitHub.</summary>
+    static class Atualizacao
+    {
+        const string Api = "https://api.github.com/repos/jozielalencar/bandeja-impressoras/releases/latest";
+
+        [DataContract]
+        class Release
+        {
+            [DataMember(Name = "tag_name")] public string Tag { get; set; }
+            [DataMember(Name = "html_url")] public string Pagina { get; set; }
+            [DataMember(Name = "assets")] public List<Arquivo> Arquivos { get; set; }
+        }
+
+        [DataContract]
+        class Arquivo
+        {
+            [DataMember(Name = "name")] public string Nome { get; set; }
+            [DataMember(Name = "browser_download_url")] public string Url { get; set; }
+        }
+
+        public class Info
+        {
+            public string Tag, Pagina, UrlMsi;
+        }
+
+        static WebClient NovoCliente()
+        {
+            // O .NET Framework 4.8 pode não oferecer TLS 1.2 por padrão, e o GitHub exige.
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            var cliente = new WebClient();
+            cliente.Headers[HttpRequestHeader.UserAgent] = "BandejaImpressoras/" + Program.Versao;
+            return cliente;
+        }
+
+        public static Info UltimaVersao()
+        {
+            using (var cliente = NovoCliente())
+            {
+                cliente.Headers[HttpRequestHeader.Accept] = "application/vnd.github+json";
+                byte[] json = cliente.DownloadData(Api);
+                using (var s = new MemoryStream(json))
+                {
+                    var r = (Release)new DataContractJsonSerializer(typeof(Release)).ReadObject(s);
+                    var msi = r.Arquivos?.FirstOrDefault(a => a.Nome != null &&
+                                  a.Nome.EndsWith(".msi", StringComparison.OrdinalIgnoreCase));
+                    return new Info { Tag = r.Tag, Pagina = r.Pagina, UrlMsi = msi?.Url };
+                }
+            }
+        }
+
+        public static string Baixar(string url)
+        {
+            string pasta = Path.Combine(Path.GetTempPath(), "BandejaImpressoras");
+            Directory.CreateDirectory(pasta);
+            string arquivo = Path.Combine(pasta, Path.GetFileName(new Uri(url).LocalPath));
+            using (var cliente = NovoCliente())
+                cliente.DownloadFile(url, arquivo);
+            return arquivo;
+        }
+
+        /// <summary>"v1.0.9" ou "1.0.9" vira Version; texto inválido vira null.</summary>
+        public static Version ParseVersao(string texto)
+        {
+            if (string.IsNullOrEmpty(texto)) return null;
+            texto = texto.Trim().TrimStart('v', 'V');
+            int fim = texto.IndexOfAny(new[] { '-', '+', ' ' });
+            if (fim >= 0) texto = texto.Substring(0, fim);
+            return Version.TryParse(texto, out var v) ? v : null;
+        }
+    }
+
     /// <summary>Lista de impressoras via API do spooler (winspool.drv / EnumPrinters).</summary>
     static class Spooler
     {
@@ -604,6 +777,10 @@ namespace BandejaImpressoras
         [DataMember(Name = "impressoraPadrao")]
         public string ImpressoraPadrao { get; set; }
 
+        /// <summary>null = nunca escolhido (o instalador liga); false = o usuário desligou pelo menu.</summary>
+        [DataMember(Name = "iniciarComWindows", EmitDefaultValue = false)]
+        public bool? IniciarComWindows { get; set; }
+
         public static Config Carregar()
         {
             var config = Ler(Arquivo);
@@ -627,7 +804,7 @@ namespace BandejaImpressoras
             return null;
         }
 
-        public void Salvar()
+        public void Salvar(bool avisar = true)
         {
             try
             {
@@ -638,7 +815,7 @@ namespace BandejaImpressoras
             catch (Exception ex)
             {
                 Log.Escrever("Falha ao salvar a configuração: " + ex.Message);
-                MessageBox.Show("Não foi possível salvar a configuração:\n" + ex.Message, "Bandeja de Impressoras",
+                if (avisar) MessageBox.Show("Não foi possível salvar a configuração:\n" + ex.Message, "Bandeja de Impressoras",
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
