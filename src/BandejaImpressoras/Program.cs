@@ -1,6 +1,7 @@
 // Bandeja de Impressoras — ícone na bandeja do sistema para abrir a fila de impressão.
 // Clique esquerdo: abre a fila de impressão da impressora padrão.
 // Clique direito: trocar a impressora padrão, iniciar com o Windows, verificar atualizações, sair.
+// Avisos de atualização chegam pelo ntfy.sh (tools/avisar-atualizacao.ps1).
 
 using System;
 using System.Collections.Generic;
@@ -166,6 +167,12 @@ namespace BandejaImpressoras
 
         readonly RegisteredWaitHandle esperaJaAberto;
 
+        // Aviso de atualização enviado pelo ntfy.sh.
+        readonly AvisoAtualizacao aviso;
+        bool conferindoAviso;
+        bool balaoAtualizacao;      // o balão na tela é o de atualização (clicar nele atualiza)
+        string versaoDisponivel;    // versão nova confirmada no GitHub depois de um aviso
+
         public TrayApp(EventWaitHandle jaAberto)
         {
             icone = new NotifyIcon
@@ -175,6 +182,7 @@ namespace BandejaImpressoras
                 Visible = true,
             };
             icone.MouseUp += (s, e) => { if (e.Button == MouseButtons.Left) AbrirFilaPadrao(); };
+            icone.BalloonTipClicked += (s, e) => { if (balaoAtualizacao) VerificarAtualizacao(); };
             menuDireito.Opening += (s, e) => { MontarMenuDireito(); e.Cancel = false; };
             AtualizarDica();
 
@@ -182,6 +190,8 @@ namespace BandejaImpressoras
             var contexto = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
             esperaJaAberto = ThreadPool.RegisterWaitForSingleObject(jaAberto,
                 (estado, tempoEsgotado) => contexto.Post(_ => AvisarJaAberto(), null), null, Timeout.Infinite, false);
+
+            aviso = new AvisoAtualizacao(() => contexto.Post(_ => ConferirAviso(), null));
 
             timerWindows.Tick += (s, e) => Sincronizar("troca no Windows");
 
@@ -194,7 +204,7 @@ namespace BandejaImpressoras
         void AvisarJaAberto()
         {
             Log.Escrever("O programa foi aberto de novo; ele já estava na bandeja.");
-            icone.ShowBalloonTip(5000, "Bandeja de Impressoras",
+            Balao(5000, "Bandeja de Impressoras",
                 "O programa já está aberto. Clique neste ícone para abrir a fila da impressora padrão.", ToolTipIcon.Info);
         }
 
@@ -209,7 +219,7 @@ namespace BandejaImpressoras
             var impressoras = Spooler.ListarImpressoras();
             if (impressoras.Count == 0)
             {
-                icone.ShowBalloonTip(5000, "Bandeja de Impressoras", "Nenhuma impressora instalada.", ToolTipIcon.Warning);
+                Balao(5000, "Bandeja de Impressoras", "Nenhuma impressora instalada.", ToolTipIcon.Warning);
                 return;
             }
 
@@ -270,17 +280,21 @@ namespace BandejaImpressoras
                 catch (Exception ex)
                 {
                     Log.Escrever("Falha ao alterar \"Iniciar com o Windows\": " + ex.Message);
-                    icone.ShowBalloonTip(8000, "Iniciar com o Windows",
+                    Balao(8000, "Iniciar com o Windows",
                         "Não foi possível alterar a inicialização automática: " + ex.Message +
                         " Um antivírus pode estar bloqueando a alteração.", ToolTipIcon.Warning);
                 }
             };
             menuDireito.Items.Add(iniciar);
 
-            var atualizar = new ToolStripMenuItem(verificandoAtualizacao ? "Verificando atualizações..." : "Verificar atualizações")
+            var atualizar = new ToolStripMenuItem(
+                verificandoAtualizacao ? "Verificando atualizações..." :
+                versaoDisponivel != null ? $"Atualizar para a versão {versaoDisponivel}" : "Verificar atualizações")
             {
                 Enabled = !verificandoAtualizacao,
             };
+            if (versaoDisponivel != null && !verificandoAtualizacao)
+                atualizar.Font = new Font(atualizar.Font, FontStyle.Bold);
             atualizar.Click += (s, e) => VerificarAtualizacao();
             menuDireito.Items.Add(atualizar);
 
@@ -334,7 +348,7 @@ namespace BandejaImpressoras
                                     "Bandeja de Impressoras", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes)
                     return;
 
-                icone.ShowBalloonTip(3000, "Bandeja de Impressoras", $"Baixando a versão {nova}...", ToolTipIcon.Info);
+                Balao(3000, "Bandeja de Impressoras", $"Baixando a versão {nova}...", ToolTipIcon.Info);
                 string arquivo = await Task.Run(() => Atualizacao.Baixar(release.UrlMsi));
                 Log.Escrever($"Instalador baixado em {arquivo}; iniciando a instalação.");
                 Process.Start("msiexec.exe", $"/i \"{arquivo}\"");
@@ -351,6 +365,54 @@ namespace BandejaImpressoras
                                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             finally { verificandoAtualizacao = false; }
+        }
+
+        /// <summary>
+        /// Chegou um aviso pelo ntfy.sh. O texto do aviso não é usado: o programa confere no GitHub se
+        /// existe mesmo uma versão nova e só então mostra o balão. Um aviso falso não instala nada.
+        /// </summary>
+        async void ConferirAviso()
+        {
+            if (conferindoAviso) return;
+            conferindoAviso = true;
+            try
+            {
+                // Espalha as consultas: em uma rede com muitos computadores, nem todos vão ao GitHub no mesmo segundo.
+                await Task.Delay(new Random().Next(0, 60000));
+                for (int tentativa = 1; ; tentativa++)
+                {
+                    string tag = await Task.Run(() => Atualizacao.TagMaisRecente());
+                    var nova = Atualizacao.ParseVersao(tag);
+                    var instalada = Atualizacao.ParseVersao(Program.Versao);
+                    if (nova != null && instalada != null && nova > instalada)
+                    {
+                        Log.Escrever($"Aviso de atualização: versão {nova} disponível (instalada {Program.Versao}).");
+                        versaoDisponivel = nova.ToString();
+                        Balao(30000, "Atualização disponível",
+                              $"A versão {nova} da Bandeja de Impressoras está disponível. Clique aqui para atualizar.",
+                              ToolTipIcon.Info, atualizacao: true);
+                        return;
+                    }
+                    if (tentativa == 2)
+                    {
+                        Log.Escrever($"Aviso de atualização ignorado: a versão instalada ({Program.Versao}) já é a mais recente ({tag}).");
+                        return;
+                    }
+                    // O GitHub pode levar um pouco para mostrar a release recém-publicada.
+                    await Task.Delay(120000);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Escrever("Falha ao conferir o aviso de atualização: " + ex.Message);
+            }
+            finally { conferindoAviso = false; }
+        }
+
+        void Balao(int tempo, string titulo, string texto, ToolTipIcon tipo, bool atualizacao = false)
+        {
+            balaoAtualizacao = atualizacao;
+            icone.ShowBalloonTip(tempo, titulo, texto, tipo);
         }
 
         // ---------- Ações ----------
@@ -380,7 +442,7 @@ namespace BandejaImpressoras
                          $" Padrão do programa: {config.ImpressoraPadrao ?? "(nenhuma)"}.");
 
             if (impressoras.Count == 0)
-                icone.ShowBalloonTip(5000, "Bandeja de Impressoras", "Nenhuma impressora instalada.", ToolTipIcon.Warning);
+                Balao(5000, "Bandeja de Impressoras", "Nenhuma impressora instalada.", ToolTipIcon.Warning);
             else if (!encontrada)
                 EscolherPadrao(impressoras, MensagemEscolha());
             else
@@ -461,7 +523,7 @@ namespace BandejaImpressoras
                 if (erro == ultimoErroAplicar) return;
                 ultimoErroAplicar = erro;
                 Log.Escrever($"Falha ao aplicar \"{nome}\" como padrão do Windows ({motivo}): {ex.Message}");
-                icone.ShowBalloonTip(8000, "Impressora padrão do Windows",
+                Balao(8000, "Impressora padrão do Windows",
                     $"Não foi possível definir \"{nome}\" como padrão do Windows: {ex.Message}", ToolTipIcon.Warning);
             }
         }
@@ -477,7 +539,7 @@ namespace BandejaImpressoras
             catch (Exception ex)
             {
                 Log.Escrever($"Falha ao abrir a fila de \"{nome}\": {ex.Message}");
-                icone.ShowBalloonTip(5000, "Erro ao abrir a fila", ex.Message, ToolTipIcon.Error);
+                Balao(5000, "Erro ao abrir a fila", ex.Message, ToolTipIcon.Error);
             }
         }
 
@@ -501,6 +563,7 @@ namespace BandejaImpressoras
             if (disposing)
             {
                 esperaJaAberto.Unregister(null);
+                aviso.Dispose();
                 timerInicio.Dispose();
                 timerWindows.Dispose();
                 icone.Dispose();
@@ -554,10 +617,103 @@ namespace BandejaImpressoras
         protected override void OnShown(EventArgs e) { base.OnShown(e); Activate(); lista.Focus(); }
     }
 
+    /// <summary>
+    /// Escuta o tópico do ntfy.sh por uma conexão HTTP que fica aberta (sem consultas periódicas).
+    /// Para avisar todos os computadores: tools\avisar-atualizacao.ps1, depois de publicar a release.
+    /// Ao abrir, o programa também recebe os avisos das últimas 12 horas (o ntfy.sh os guarda por esse tempo),
+    /// para quem estava com o computador desligado na hora do aviso.
+    /// </summary>
+    sealed class AvisoAtualizacao : IDisposable
+    {
+        public const string Topico = "bandeja-impressoras-3bfd00a68371c36472f5bbc4";
+        const string Url = "https://ntfy.sh/" + Topico + "/json";
+
+        readonly Action recebido;
+        readonly ManualResetEvent parar = new ManualResetEvent(false);
+        volatile HttpWebRequest conexao;
+
+        [DataContract]
+        class Evento
+        {
+            [DataMember(Name = "id")] public string Id { get; set; }
+            [DataMember(Name = "time")] public long Hora { get; set; }
+            [DataMember(Name = "event")] public string Tipo { get; set; }
+        }
+
+        public AvisoAtualizacao(Action recebido)
+        {
+            this.recebido = recebido;
+            new Thread(Escutar) { IsBackground = true, Name = "AvisoAtualizacao" }.Start();
+        }
+
+        void Escutar()
+        {
+            string desde = "12h";
+            string ultimoId = null;
+            string ultimoErro = null;
+            int espera = 5;
+            var leitorJson = new DataContractJsonSerializer(typeof(Evento));
+
+            while (!parar.WaitOne(0))
+            {
+                try
+                {
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                    var req = (HttpWebRequest)WebRequest.Create(Url + "?since=" + Uri.EscapeDataString(desde));
+                    req.UserAgent = "BandejaImpressoras/" + Program.Versao;
+                    req.Timeout = 30000;
+                    req.ReadWriteTimeout = 120000; // o ntfy.sh manda um "keepalive" a cada 45 s; sem nada em 2 min, reconecta
+                    conexao = req;
+                    using (var resp = req.GetResponse())
+                    using (var leitor = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        if (ultimoErro != null || desde == "12h")
+                            Log.Escrever("Aguardando avisos de atualização (ntfy.sh).");
+                        ultimoErro = null;
+                        espera = 5;
+                        string linha;
+                        while (!parar.WaitOne(0) && (linha = leitor.ReadLine()) != null)
+                        {
+                            if (linha.Length == 0) continue;
+                            Evento ev;
+                            using (var s = new MemoryStream(Encoding.UTF8.GetBytes(linha)))
+                                ev = (Evento)leitorJson.ReadObject(s);
+                            // Ao reconectar, pede só o que veio depois do último evento visto.
+                            if (ev.Hora > 0) desde = ev.Hora.ToString();
+                            if (ev.Tipo != "message" || ev.Id == ultimoId) continue;
+                            ultimoId = ev.Id;
+                            Log.Escrever("Aviso de atualização recebido.");
+                            recebido();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (parar.WaitOne(0)) break;
+                    // Sem internet ou ntfy.sh bloqueado: registra uma vez e tenta de novo, cada vez esperando mais (até 10 min).
+                    if (ex.Message != ultimoErro)
+                        Log.Escrever("Sem conexão para avisos de atualização (ntfy.sh): " + ex.Message);
+                    ultimoErro = ex.Message;
+                    if (parar.WaitOne(espera * 1000)) break;
+                    espera = Math.Min(espera * 2, 600);
+                    continue;
+                }
+                parar.WaitOne(5000); // o servidor encerrou a conexão: reconecta em instantes
+            }
+        }
+
+        public void Dispose()
+        {
+            parar.Set();
+            try { conexao?.Abort(); } catch (Exception) { }
+        }
+    }
+
     /// <summary>Consulta a última versão publicada nas Releases do GitHub.</summary>
     static class Atualizacao
     {
         const string Api = "https://api.github.com/repos/jozielalencar/bandeja-impressoras/releases/latest";
+        const string Pagina = "https://github.com/jozielalencar/bandeja-impressoras/releases";
 
         [DataContract]
         class Release
@@ -601,6 +757,27 @@ namespace BandejaImpressoras
                                   a.Nome.EndsWith(".msi", StringComparison.OrdinalIgnoreCase));
                     return new Info { Tag = r.Tag, Pagina = r.Pagina, UrlMsi = msi?.Url };
                 }
+            }
+        }
+
+        /// <summary>
+        /// Tag da última release pelo redirecionamento de github.com/.../releases/latest.
+        /// Não usa a API, que permite só 60 consultas por hora por IP (pouco para uma rede inteira atrás do mesmo IP).
+        /// </summary>
+        public static string TagMaisRecente()
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            var req = (HttpWebRequest)WebRequest.Create(Pagina + "/latest");
+            req.Method = "HEAD";
+            req.AllowAutoRedirect = false;
+            req.UserAgent = "BandejaImpressoras/" + Program.Versao;
+            req.Timeout = 30000;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            {
+                string destino = resp.Headers[HttpResponseHeader.Location];
+                int i = destino?.LastIndexOf("/tag/", StringComparison.Ordinal) ?? -1;
+                if (i < 0) throw new InvalidOperationException("Resposta inesperada do GitHub (" + (int)resp.StatusCode + ").");
+                return Uri.UnescapeDataString(destino.Substring(i + 5));
             }
         }
 
