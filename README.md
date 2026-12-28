@@ -37,7 +37,7 @@ O programa aparece em *Configurações › Aplicativos › Aplicativos instalado
 O programa não procura atualizações sozinho. Depois de publicar a release no GitHub, rode:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File toolsvisar-atualizacao.ps1
+powershell -ExecutionPolicy Bypass -File tools\avisar-atualizacao.ps1
 ```
 
 Os computadores com o programa aberto recebem o aviso na hora. Quem estiver com o computador desligado recebe ao abrir o programa, se for nas 12 horas seguintes. Depois disso, só pelo menu **Verificar atualizações**.
@@ -70,8 +70,8 @@ Tudo usa APIs nativas do Windows, sem software de terceiros (o único serviço e
 - **Configuração:** `C:\Atlas\bandeja-impressoras\config.json`. As versões até a 1.0.7 usavam `%APPDATA%\BandejaImpressoras\config.json`, e esse arquivo é migrado automaticamente na primeira abertura.
 - **Log:** `C:\Atlas\bandeja-impressoras\log.txt`. Registra início, impressoras encontradas, trocas de padrão e erros. Ao passar de 1 MB, o conteúdo vai para `log.anterior.txt`. A desinstalação mantém `config.json` e `log.txt`, para uma atualização não perder a escolha.
 - **Iniciar com o Windows:** atalho `Bandeja de Impressoras.lnk` na pasta Inicializar do usuário (`shell:startup`). O instalador cria o atalho, a não ser que `config.json` registre que o usuário o desligou (`"iniciarComWindows": false`). O desinstalador apaga o atalho.
-- **Atualizações:** `https://api.github.com/repos/jozielalencar/bandeja-impressoras/releases/latest`, comparando a tag da release com a versão instalada. O `.msi` é baixado para `%TEMP%\BandejaImpressoras` e aberto com `msiexec /i`.
-- **Avisos de atualização:** o programa mantém uma conexão aberta com o serviço gratuito [ntfy.sh](https://ntfy.sh), no tópico definido em `AvisoAtualizacao.Topico` (o mesmo de `toolsvisar-atualizacao.ps1`). Não há consultas periódicas: o ntfy.sh só manda um sinal de vida a cada 45 segundos. Se a internet cair ou um firewall bloquear `ntfy.sh`, o programa tenta de novo, esperando cada vez mais (até 10 minutos), e registra o erro no log uma vez só. O texto do aviso é ignorado e funciona apenas como gatilho. O programa só oferece a versão publicada nas Releases do GitHub, então quem descobrir o nome do tópico consegue no máximo disparar uma conferência à toa. Para conferir, o programa lê o redirecionamento de `github.com/.../releases/latest`, sem usar a API do GitHub, que permite só 60 consultas por hora por IP.
+- **Atualizações:** `https://api.github.com/repos/jozielalencar/bandeja-impressoras/releases/latest`, comparando a tag da release com a versão instalada. O `.msi` é baixado para `%TEMP%\BandejaImpressoras` e só é aberto, com `msiexec /i`, se o SHA-256 for igual ao informado pelo GitHub. Se o GitHub não informar o SHA-256, o programa oferece apenas abrir a página de download.
+- **Avisos de atualização:** o programa mantém uma conexão aberta com o serviço gratuito [ntfy.sh](https://ntfy.sh), no tópico definido em `AvisoAtualizacao.Topico` (o mesmo de `tools\avisar-atualizacao.ps1`). Não há consultas periódicas: o ntfy.sh só manda um sinal de vida a cada 45 segundos. Se a internet cair ou um firewall bloquear `ntfy.sh`, o programa tenta de novo, esperando cada vez mais (até 10 minutos), e registra o erro no log uma vez só. O texto do aviso é ignorado e funciona apenas como gatilho. O programa só oferece a versão publicada nas Releases do GitHub, então quem descobrir o nome do tópico consegue no máximo disparar uma conferência à toa. Para conferir, o programa lê o redirecionamento de `github.com/.../releases/latest`, sem usar a API do GitHub, que permite só 60 consultas por hora por IP.
 
 Todo o código está em [`src/BandejaImpressoras/Program.cs`](src/BandejaImpressoras/Program.cs).
 

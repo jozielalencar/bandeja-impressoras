@@ -15,6 +15,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -336,8 +337,11 @@ namespace BandejaImpressoras
 
                 Log.Escrever($"Atualização disponível: {release.Tag} (instalada {Program.Versao}).");
                 string texto = $"A versão {nova} está disponível (instalada: {Program.Versao}).\n\n";
-                if (release.UrlMsi == null)
+                if (release.UrlMsi == null || release.Sha256 == null)
                 {
+                    // Sem o SHA-256 não dá para conferir o arquivo: o programa não instala sozinho.
+                    Log.Escrever("A release não tem " + (release.UrlMsi == null ? "o .msi" : "o SHA-256 do .msi") +
+                                 "; oferecendo a página de download.");
                     if (MessageBox.Show(texto + "Abrir a página de download?", "Bandeja de Impressoras",
                                         MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
                         Process.Start(release.Pagina);
@@ -349,7 +353,7 @@ namespace BandejaImpressoras
                     return;
 
                 Balao(3000, "Bandeja de Impressoras", $"Baixando a versão {nova}...", ToolTipIcon.Info);
-                string arquivo = await Task.Run(() => Atualizacao.Baixar(release.UrlMsi));
+                string arquivo = await Task.Run(() => Atualizacao.Baixar(release.UrlMsi, release.Sha256));
                 Log.Escrever($"Instalador baixado em {arquivo}; iniciando a instalação.");
                 Process.Start("msiexec.exe", $"/i \"{arquivo}\"");
 
@@ -728,11 +732,13 @@ namespace BandejaImpressoras
         {
             [DataMember(Name = "name")] public string Nome { get; set; }
             [DataMember(Name = "browser_download_url")] public string Url { get; set; }
+            /// <summary>Calculado pelo GitHub no envio do arquivo: "sha256:" + 64 dígitos hexadecimais.</summary>
+            [DataMember(Name = "digest")] public string Digest { get; set; }
         }
 
         public class Info
         {
-            public string Tag, Pagina, UrlMsi;
+            public string Tag, Pagina, UrlMsi, Sha256;
         }
 
         static WebClient NovoCliente()
@@ -755,7 +761,7 @@ namespace BandejaImpressoras
                     var r = (Release)new DataContractJsonSerializer(typeof(Release)).ReadObject(s);
                     var msi = r.Arquivos?.FirstOrDefault(a => a.Nome != null &&
                                   a.Nome.EndsWith(".msi", StringComparison.OrdinalIgnoreCase));
-                    return new Info { Tag = r.Tag, Pagina = r.Pagina, UrlMsi = msi?.Url };
+                    return new Info { Tag = r.Tag, Pagina = r.Pagina, UrlMsi = msi?.Url, Sha256 = LerSha256(msi?.Digest) };
                 }
             }
         }
@@ -781,13 +787,34 @@ namespace BandejaImpressoras
             }
         }
 
-        public static string Baixar(string url)
+        /// <summary>Extrai o SHA-256 de "sha256:..."; ausente ou em outro formato vira null.</summary>
+        static string LerSha256(string digest)
+        {
+            const string prefixo = "sha256:";
+            if (digest == null || !digest.StartsWith(prefixo, StringComparison.OrdinalIgnoreCase)) return null;
+            string hash = digest.Substring(prefixo.Length);
+            return hash.Length == 64 && hash.All(Uri.IsHexDigit) ? hash : null;
+        }
+
+        /// <summary>Baixa o instalador e confere o SHA-256. Se não bater, apaga o arquivo e lança uma exceção.</summary>
+        public static string Baixar(string url, string sha256)
         {
             string pasta = Path.Combine(Path.GetTempPath(), "BandejaImpressoras");
             Directory.CreateDirectory(pasta);
             string arquivo = Path.Combine(pasta, Path.GetFileName(new Uri(url).LocalPath));
             using (var cliente = NovoCliente())
                 cliente.DownloadFile(url, arquivo);
+
+            string calculado;
+            using (var s = File.OpenRead(arquivo))
+            using (var sha = SHA256.Create())
+                calculado = BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "");
+            if (!string.Equals(calculado, sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                Log.Escrever($"SHA-256 do instalador não confere: esperado {sha256}, calculado {calculado}.");
+                File.Delete(arquivo);
+                throw new InvalidDataException("O instalador baixado está corrompido ou foi alterado e não será instalado. Tente de novo.");
+            }
             return arquivo;
         }
 
@@ -866,6 +893,11 @@ namespace BandejaImpressoras
             return mudou;
         }
 
+        const int ERROR_INSUFFICIENT_BUFFER = 122;
+
+        /// <summary>Última falha registrada, para não repetir a mesma linha no log a cada 2 segundos.</summary>
+        static string ultimoErroListar;
+
         // Nível 4 só lê o registro (não consulta servidores de rede), por isso é rápido e não trava
         // quando uma impressora compartilhada está desligada.
         public static List<string> ListarImpressoras()
@@ -874,8 +906,17 @@ namespace BandejaImpressoras
             const int flags = PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS;
             try
             {
-                EnumPrinters(flags, null, 4, IntPtr.Zero, 0, out int necessario, out _);
-                if (necessario <= 0) return nomes;
+                // Com impressoras instaladas, a primeira chamada falha com "buffer insuficiente" e informa o tamanho.
+                if (!EnumPrinters(flags, null, 4, IntPtr.Zero, 0, out int necessario, out _))
+                {
+                    int erro = Marshal.GetLastWin32Error();
+                    if (erro != ERROR_INSUFFICIENT_BUFFER) throw new Win32Exception(erro);
+                }
+                if (necessario <= 0)
+                {
+                    ultimoErroListar = null;
+                    return nomes; // nenhuma impressora instalada
+                }
 
                 IntPtr buffer = Marshal.AllocHGlobal(necessario);
                 try
@@ -891,11 +932,14 @@ namespace BandejaImpressoras
                     }
                 }
                 finally { Marshal.FreeHGlobal(buffer); }
+                ultimoErroListar = null;
             }
             catch (Exception ex)
             {
-                // Spooler parado, por exemplo: devolve lista vazia em vez de derrubar o programa.
-                Debug.WriteLine(ex);
+                // Spooler parado, por exemplo: registra a causa e devolve lista vazia em vez de derrubar o programa.
+                string erro = ex.Message + (ex is Win32Exception w ? $" (código {w.NativeErrorCode})" : "");
+                if (erro != ultimoErroListar) Log.Escrever("Falha ao listar as impressoras: " + erro);
+                ultimoErroListar = erro;
             }
             return nomes.Distinct(StringComparer.OrdinalIgnoreCase)
                         .OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
@@ -986,8 +1030,16 @@ namespace BandejaImpressoras
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(Arquivo));
-                using (var s = File.Create(Arquivo))
+                // Grava em um arquivo temporário e só depois troca: se o computador desligar no meio
+                // da gravação, o config.json anterior continua inteiro.
+                string temporario = Arquivo + ".tmp";
+                using (var s = File.Create(temporario))
+                {
                     new DataContractJsonSerializer(typeof(Config)).WriteObject(s, this);
+                    s.Flush(true); // garante que o conteúdo foi para o disco antes da troca
+                }
+                if (File.Exists(Arquivo)) File.Replace(temporario, Arquivo, null, true);
+                else File.Move(temporario, Arquivo);
             }
             catch (Exception ex)
             {
